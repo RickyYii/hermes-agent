@@ -562,6 +562,11 @@ def _fail_closed_block(spec: ShellHookSpec, reason: str) -> dict[str, Any]:
     return {"action": "block", "message": f"hook {spec.command} failed closed: {reason}"}
 
 
+def exit_code_blocks(event: str, returncode: Optional[int]) -> bool:
+    """Whether this exit code is a block directive for ``event`` rather than a failed run."""
+    return returncode == BLOCK_EXIT_CODE and event in _BLOCKING_EVENTS
+
+
 def _evaluate_result(
     spec: ShellHookSpec, r: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
@@ -595,7 +600,7 @@ def _evaluate_result(
     stderr = r["stderr"].strip()
     if stderr:
         logger.debug("shell hook stderr (event=%s command=%s): %s", spec.event, spec.command, stderr[:_STDERR_MESSAGE_LIMIT])
-    if r["returncode"] == BLOCK_EXIT_CODE and blocking_event:
+    if exit_code_blocks(spec.event, r["returncode"]):
         parsed = _parse_response(spec.event, r["stdout"])
         if isinstance(parsed, dict) and parsed.get("action") == "block":
             return parsed

@@ -201,6 +201,56 @@ class TestHooksDoctor:
         assert "not allowlisted" in out.lower()
         assert "skipped JSON smoke test" in out
 
+    @staticmethod
+    def _doctor_approved(event: str, script: Path) -> str:
+        """Doctor output for one allowlisted hook, so the smoke test really runs the script."""
+        shell_hooks._record_approval(event, str(script))
+        cfg = {"hooks": {event: [{"command": str(script)}]}}
+        with patch("hermes_cli.config.load_config", return_value=cfg):
+            return _run(SimpleNamespace(hooks_action="doctor"))
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize(
+        "event, body",
+        [
+            ("pre_llm_call", "echo 'hook crashed' >&2\nexit 1\n"),
+            ("pre_llm_call", "printf '{\"context\": \"x\"}\\n'\necho 'hook crashed' >&2\nexit 1\n"),
+            # Exit 2 is a block directive only where the runtime honors one.
+            ("pre_llm_call", "echo 'hook crashed' >&2\nexit 2\n"),
+            ("pre_tool_call", "echo 'hook crashed' >&2\nexit 1\n"),
+        ],
+        ids=["empty-stdout", "valid-json-stdout", "exit-2-on-non-blocking-event", "pre-tool-call-exit-1"],
+    )
+    def test_nonzero_exit_is_a_problem(self, tmp_path, event, body):
+        """Regression for #162259: the runtime logs a non-zero hook exit as a failure on every
+        firing, so the smoke test must not report that run as healthy, whatever stdout held."""
+        out = self._doctor_approved(event, _hook_script(tmp_path, "#!/usr/bin/env bash\n" + body))
+
+        assert "All shell hooks look healthy" not in out
+        assert "1 issue(s) found" in out
+        assert "hook crashed" in out, "stderr is what tells the user why the hook failed"
+
+    @pytest.mark.platforms("linux")
+    def test_exit_2_block_on_pre_tool_call_is_not_a_problem(self, tmp_path):
+        """Exit 2 from a pre_tool_call hook is the documented block directive, not a failure:
+        doctor reports the block the dispatcher receives."""
+        script = _hook_script(
+            tmp_path, "#!/usr/bin/env bash\necho 'rm -rf is not permitted' >&2\nexit 2\n",
+        )
+        out = self._doctor_approved("pre_tool_call", script)
+
+        assert "All shell hooks look healthy" in out
+        assert "rm -rf is not permitted" in out
+        assert "observer-only" not in out
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("body", ["exit 0\n", "printf '{}\\n'\n"], ids=["empty-stdout", "valid-json-stdout"])
+    def test_clean_exit_is_healthy(self, tmp_path, body):
+        script = _hook_script(tmp_path, "#!/usr/bin/env bash\n" + body)
+        out = self._doctor_approved("on_session_start", script)
+
+        assert "All shell hooks look healthy" in out
+
 
 def test_print_run_result_shows_decision_for_error_and_timeout():
     """A failing hook's decision must be printed, not hidden by early returns (#115968).

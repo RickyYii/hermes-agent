@@ -337,7 +337,17 @@ def _doctor_one(spec, shell_hooks) -> int:
             rc = result.get("returncode")
             elapsed = result.get("elapsed_seconds", 0)
             stdout = (result.get("stdout") or "").strip()
-            if not stdout:
+            if shell_hooks.exit_code_blocks(spec.event, rc):
+                print(f"      ✓ exit {rc} blocks the tool call on synthetic payload "
+                      f"({elapsed}s): {_truncate(result['parsed']['message'], 120)}")
+            elif rc != 0:
+                # The runtime warns about this exit on every firing, whatever stdout held.
+                problems += 1
+                print(f"      ✗ exited with code {rc} on synthetic payload ({elapsed}s)")
+                stderr = (result.get("stderr") or "").strip()
+                if stderr:
+                    print(f"        stderr: {_truncate(stderr, 400)}")
+            elif not stdout:
                 print(f"      ✓ ran clean with empty stdout "
                       f"(exit={rc}, {elapsed}s) — hook is observer-only")
             else:
