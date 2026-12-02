@@ -679,8 +679,34 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+class WorktreeBranchHeld(RuntimeError):
+    """``git worktree add`` failed while another live checkout has the branch checked out.
+
+    Git allows a branch in one worktree at a time, so the refusal lifts on its own once that
+    checkout is removed or switches branch; nothing about the refused task needs fixing.
+    """
+
+
+def _live_checkout_of_branch(repo_root: Path, branch_name: str) -> Optional[Path]:
+    """The worktree git lists as having ``branch_name`` checked out, when it is still on disk.
+
+    A registration whose checkout is gone holds the branch just the same, but nothing will
+    ever release it: that is not a live holder.
+    """
+    listing = _git(repo_root, "worktree", "list", "--porcelain", timeout=30).stdout
+    for record in listing.split("\n\n"):
+        fields = dict(line.partition(" ")[::2] for line in record.splitlines())
+        if fields.get("branch") == f"refs/heads/{branch_name}":
+            holder = Path(fields["worktree"])
+            return holder if (holder / ".git").exists() else None
+    return None
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
-    """Materialize ``target`` as a linked git worktree under ``repo_root``."""
+    """Materialize ``target`` as a linked git worktree under ``repo_root``.
+
+    Raises :class:`WorktreeBranchHeld` when the add fails and a live checkout holds the branch.
+    """
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
     if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
@@ -693,6 +719,14 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
     result = _git(repo_root, *args, timeout=60)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
+        # Ask git who has the branch rather than match its message, which is localized and
+        # differs between git versions. The holder leads: recorded errors are cut at 500 chars.
+        holder = _live_checkout_of_branch(repo_root, branch_name)
+        if holder is not None:
+            raise WorktreeBranchHeld(
+                f"branch {branch_name} is checked out in the worktree at {holder}; "
+                f"git worktree add failed for {target}: {stderr}"
+            )
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
