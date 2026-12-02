@@ -286,6 +286,49 @@ class TestGatewayLifecyclePattern:
     def test_python_argv_stripping_stays_narrow(self, text):
         assert not _contains_gateway_lifecycle_command(text), f"Should NOT match: {text!r}"
 
+    @pytest.mark.parametrize("text", [
+        # #160982: with the commas gone, the KEY of the next field ("stop", "restart", "load")
+        # sat right behind a value that merely names the service manager and read as
+        # `launchctl stop … ai.hermes.gateway`. A key or keyword argument is a name, not a word
+        # the OS execs: `launchctl stop:` / `systemctl restart=` run nothing.
+        '{"manager": "launchctl", "stop": "never", "label": "ai.hermes.gateway"}',
+        '{"manager":"launchctl","load":true,"label":"ai.hermes.gateway"}',
+        '{"service_manager": "systemctl", "restart": "on-failure", "unit": "hermes-gateway.service"}',
+        '{"units": [{"init": "systemctl", "start": "auto", "unit": "hermes-gateway"}]}',
+        # The same fields inside a longer prompt, a YAML flow mapping and a TOML inline table.
+        'Check the supervisor settings {"manager": "launchctl", "disable": false, '
+        '"label": "ai.hermes.gateway"} against the plist and report drift.',
+        "supervisor: {manager: launchctl, remove: false, label: ai.hermes.gateway}",
+        'svc = { manager = "systemctl", restart = "always", unit = "hermes-gateway" }',
+        # Python spells the same data as a dict literal or keyword arguments.
+        'CONFIG = {"service_manager": "systemctl", "restart": "always", "unit": "hermes-gateway.service"}',
+        'svc = Service(manager="systemctl", restart="always", unit="hermes-gateway")',
+    ])
+    def test_verb_named_field_is_not_an_argv_word(self, text):
+        assert not _contains_gateway_lifecycle_command(text), f"Should NOT match: {text!r}"
+
+    @pytest.mark.parametrize("text", [
+        # A command inside ONE field, and an argv array, still block — whatever key, keyword or
+        # annotation sits around them, including a key that is itself named like the verb.
+        '{"cmd": "launchctl bootout gui/501/ai.hermes.gateway"}',
+        '{"steps": ["echo hi", "systemctl restart hermes-gateway"]}',
+        '["launchctl", "bootout", "gui/501/ai.hermes.gateway"]',
+        '{"argv": ["hermes", "gateway", "restart"]}',
+        '{"restart": ["systemctl", "restart", "hermes-gateway"]}',
+        '{"stop":["launchctl","stop","ai.hermes.gateway"]}',
+        '{"cmd": ["launchctl", "bootout"], "label": "ai.hermes.gateway"}',
+        'subprocess.run(["systemctl", "restart", "hermes-gateway"], check=True, timeout=30)',
+        'CMDS = {"stop": ["launchctl", "stop", "ai.hermes.gateway"]}',
+        'cmd: list[str] = ["hermes", "gateway", "restart"]',
+        'run(["env", "X=1", "hermes", "gateway", "restart"])',
+        # A colon or `=` AFTER the list (slice, ternary, comparison) does not bind its last word.
+        'argv = ["hermes", "gateway", "restart"][:3]',
+        'ok ? ["launchctl", "stop", "ai.hermes.gateway"] : null',
+        'if ["hermes", "gateway", "restart"] == argv: pass',
+    ])
+    def test_argv_words_beside_named_fields_still_blocked(self, text):
+        assert _contains_gateway_lifecycle_command(text), f"Should match: {text!r}"
+
     def test_inert_heredoc_body_prose_not_blocked(self):
         # #88336: a quoted-delimiter heredoc feeding a data sink is inert
         # data — runbook prose inside it must not block.
@@ -1037,6 +1080,28 @@ class TestLifecycleGuardModule:
         script.write_text('import os\nos.system("hermes gateway restart")\n', encoding="utf-8")
         with pytest.raises(GatewayLifecycleBlocked):
             check_gateway_lifecycle("clean prompt", str(script))
+
+    def test_script_describing_the_unit_in_a_dict_is_not_blocked(self, tmp_path):
+        """#160982: a cron script that only DESCRIBES the gateway unit (a config dict whose
+        "restart" key follows the "systemctl" value) creates; the same file running the argv
+        does not."""
+        from cron.lifecycle_guard import GatewayLifecycleBlocked, check_gateway_lifecycle
+        script = tmp_path / "unit_report.py"
+        script.write_text(
+            'UNIT = {"service_manager": "systemctl", "restart": "always", "unit": "hermes-gateway.service"}\n'
+            'print(UNIT["unit"], UNIT["restart"])\n',
+            encoding="utf-8",
+        )
+        check_gateway_lifecycle("summarise the unit settings", str(script))
+
+        script.write_text(
+            'import subprocess\n'
+            'UNIT = {"service_manager": "systemctl", "restart": "always", "unit": "hermes-gateway.service"}\n'
+            'subprocess.run(["systemctl", "restart", "hermes-gateway.service"], check=True)\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(GatewayLifecycleBlocked):
+            check_gateway_lifecycle("summarise the unit settings", str(script))
 
 
 

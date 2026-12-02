@@ -237,6 +237,12 @@ _SHELL_LINE_CONTINUATION = re.compile(r"\\\r?\n[ \t]*")
 # words with brackets/commas. Stripped only for the token-join re-scan, never from raw text.
 # See #68289.
 _ARGV_LIST_PUNCTUATION = re.compile(r"[\[\],]+")
+# A name bound with `:` or `=` in that re-scan is a mapping key or keyword argument (`"stop":
+# "never"`, `restart="always"`), never an exec'd word, so it must not complete `launchctl` /
+# `systemctl` from the field before it. Dotted, dashed and path tokens are not names: a label keeps
+# its anchor (`ai.hermes.gateway:/a.plist`).
+# See #160982.
+_ARGV_BOUND_NAME = re.compile(r"(?<![\w./\-])\w++(?=\s*[:=])")
 
 # Branch A2: `hermes -p <profile> gateway restart|stop` (also `--profile <name>` /
 # `--profile=<name>`). The selector breaks Branch A's adjacency. A sibling-profile restart is a
@@ -388,6 +394,12 @@ def _named_profile_is_current(named: str) -> bool:
 
 # --- direct string scans ----------------------------------------------------------------------
 
+def _argv_words(joined: str) -> str:
+    """The words of a token-joined segment that an argv list would exec: bound names blanked,
+    list punctuation dropped."""
+    return _ARGV_LIST_PUNCTUATION.sub(" ", _ARGV_BOUND_NAME.sub("", joined))
+
+
 def _contains_launchctl_gateway_lifecycle(normalized_text: str) -> bool:
     """Order-independent companion to Branch B — see the verbs regex comment."""
     return bool(_LAUNCHCTL_LIFECYCLE_VERBS_RE.search(normalized_text)) and bool(
@@ -452,8 +464,7 @@ def contains_gateway_lifecycle_command(text: str) -> bool:
         joined = " ".join(segment)
         if joined and _GATEWAY_LIFECYCLE_PATTERN.search(joined):
             return True
-        stripped = _ARGV_LIST_PUNCTUATION.sub(" ", joined)
-        if stripped != joined and _GATEWAY_LIFECYCLE_PATTERN.search(stripped):
+        if _ARGV_LIST_PUNCTUATION.search(joined) and _GATEWAY_LIFECYCLE_PATTERN.search(_argv_words(joined)):
             return True
     # The label may be built in an earlier `;`-segment, so no pass above sees verb + label together.
     # Order-independent launchctl pass (#77083): a shell loop can build the gateway label from a variable
@@ -478,7 +489,7 @@ def first_gateway_lifecycle_match(text: str) -> Optional[str]:
         return match.group(0)
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
-        for candidate in (joined, _ARGV_LIST_PUNCTUATION.sub(" ", joined)):
+        for candidate in (joined, _argv_words(joined)):
             match = _GATEWAY_LIFECYCLE_PATTERN.search(candidate)
             if match:
                 return match.group(0)
