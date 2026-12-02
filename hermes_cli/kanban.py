@@ -332,6 +332,44 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     return 0
 
 
+def _calling_session_id() -> Optional[str]:
+    """The session this command runs for, when the active profile's state.db has it; else None.
+
+    A ``hermes kanban`` process started from an agent turn gets the turn's session as
+    ``HERMES_SESSION_ID`` in its environment (the local terminal backend sets it per command).
+    A process that hosts sessions itself mirrors the LAST agent it built into ``os.environ``,
+    so there only an id bound in the calling context counts: an in-process ``/kanban`` handled
+    before its session is bound names no session rather than another conversation's.
+    """
+    from gateway.session_context import bound_session_env, session_context_engaged
+    from hermes_constants import get_hermes_home
+    from persistence.core.errors import PersistenceError
+    from persistence_assembly import open_persistence_reader
+
+    session_id = bound_session_env("HERMES_SESSION_ID")
+    if not session_id and not session_context_engaged():
+        session_id = os.environ.get("HERMES_SESSION_ID", "")
+    session_id = str(session_id or "").strip()
+    if not session_id:
+        return None
+    try:
+        with open_persistence_reader(get_hermes_home()) as state:
+            return session_id if state.sessions.get(session_id) else None
+    except (PersistenceError, OSError):  # no readable state.db here: nothing can resolve the id
+        return None
+
+
+def _origin_session_id(conn) -> Optional[str]:
+    """``tasks.session_id`` for a card this command creates, resolved as ``kanban_create``
+    does: a dispatcher worker's owning card's durable origin (the worker's own session is
+    transient), else the calling session."""
+    from agent.delegation_context import owned_kanban_task
+
+    owner_id = owned_kanban_task()
+    owner = kb.get_task(conn, owner_id) if owner_id else None
+    return (owner.session_id if owner else None) or _calling_session_id()
+
+
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
@@ -377,6 +415,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
+            session_id=_origin_session_id(conn),
         )
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
@@ -405,6 +444,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             synthesizer_assignee=args.synthesizer, tenant=args.tenant,
             created_by=args.created_by or _profile_author(), priority=args.priority,
             idempotency_key=getattr(args, "idempotency_key", None),
+            session_id=_origin_session_id(conn),
         )
     if getattr(args, "json", False):
         _print_json(created.as_dict())
