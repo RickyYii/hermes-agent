@@ -571,7 +571,39 @@ def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
         _lifecycle._reregister_orphaned_adopters()
 
 
+def _apply_edited_tool_filters(servers: dict[str, dict]) -> None:
+    """Re-bound what this scope's own registered servers expose when their ``tools`` block was
+    edited in config after they registered. Registration reads the block from the dict the
+    connection started with, so without this a narrowed ``include``/``exclude`` left every dropped
+    tool searchable and callable for the life of the process. A live connection re-registers in
+    place; a lazy (schema-cache) registration is forgotten, which makes it a discovery candidate
+    again. A server that cannot take the edit keeps its registration and is retried next pass."""
+    scope = _core._mcp_registry_scope()
+    live, lazy = [], []
+    with _core._lock:
+        for name, config in servers.items():
+            if not mcp_server_enabled(config):
+                continue
+            key = _server_key(name, scope, current=False)
+            tools_config = config.get("tools") or {}
+            server, lazy_config = _core._servers.get(key), _core._lazy_server_configs.get(key)
+            if server is not None:
+                if ((getattr(server, "_config", None) or {}).get("tools") or {}) != tools_config:
+                    live.append((name, server, tools_config))
+            elif lazy_config is not None and (lazy_config.get("tools") or {}) != tools_config:
+                lazy.append(key)
+    for key in lazy:
+        _forget_lazy_server(key)
+    for name, server, tools_config in live:
+        try:
+            _loop._run_on_mcp_loop(lambda s=server, t=tools_config: s._apply_tools_config(t))
+        except Exception:  # one server's unusable block must not stop the pass for the others
+            logger.warning("MCP server '%s': could not apply the tools filter edited in config; its "
+                           "previous tool registration stays until the next pass", name, exc_info=True)
+
+
 def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
+    _apply_edited_tool_filters(servers)
     scoped_healed = _registration.register_connected_into_current_scope(servers)
     if not servers:
         logger.debug("No explicit MCP servers provided")
@@ -676,7 +708,8 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
 def reconcile_mcp_servers_with_config() -> dict[str, list[str]]:
     """Bring the live server set in step with ``mcp_servers`` as it is on disk NOW: tear down
     servers that were removed from config or set ``enabled: false`` (a parked server keeps
-    self-probing forever otherwise — for hours after the user deleted its entry), then connect
+    self-probing forever otherwise — for hours after the user deleted its entry), re-register a
+    server whose ``tools`` filter was edited (:func:`_apply_edited_tool_filters`), then connect
     anything enabled that is not live via :func:`discover_mcp_tools` — newly configured, or one
     whose earlier connect failed and whose cooldown has lapsed. Scoped to the current registry
     scope (one multiplexed profile's config prunes only its own connections). A lazily registered
@@ -686,6 +719,7 @@ def reconcile_mcp_servers_with_config() -> dict[str, list[str]]:
     with _owner_secret_scope():
         servers = _config._load_mcp_config()
     wanted = {name for name, cfg in servers.items() if mcp_server_enabled(cfg)}
+    _apply_edited_tool_filters(servers)
     scope = _core._mcp_registry_scope()
     with _core._lock:
         owned = [key for key, owner in _core._server_scope_keys.items() if owner == scope]

@@ -166,6 +166,24 @@ class MCPServerHealthMixin:
                 logger.info("MCP server '%s': dynamically refreshed %d tool(s) (no changes)",
                             self.name, len(self._registered_tool_names))
 
+    async def _apply_tools_config(self, tools_config) -> None:
+        """Re-register under a ``tools`` block edited in config while this server ran: in place like
+        :meth:`_refresh_tools`, re-filtering the last listing (no reconnect, no RPC). The block is
+        adopted only once registration under it succeeded, so a block that cannot be applied is
+        retried on the next pass. A server whose tools are withdrawn (parked, never connected)
+        only adopts it: the revival's own registration reads ``_config``."""
+        async with self._refresh_lock:
+            old_tool_names = set(self._registered_tool_names)
+            config = {**self._config, "tools": tools_config}
+            if old_tool_names or self.session is not None:
+                registered_names = _registration._register_server_tools(self.name, self, config)
+                self._deregister_owned(old_tool_names - set(registered_names))
+                self._registered_tool_names = registered_names
+                logger.info("MCP server '%s': tools filter changed in config; %d tool(s) removed, %d added",
+                            self.name, len(old_tool_names - set(registered_names)),
+                            len(set(registered_names) - old_tool_names))
+            self._config = config
+
     async def _keepalive_probe(self) -> None:
         """Exercise the session; raise on a genuine connection failure. ``ping`` first (cheap,
         OPTIONAL); on -32601 latch ``_ping_unsupported`` (reset per transport connection) and fall
